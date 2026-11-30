@@ -25,6 +25,55 @@ class IngestResponse(BaseModel):
     total_chunks: int
 
 
+class DocumentUploadResponse(BaseModel):
+    document_id: str
+    file_name: str
+    file_size: int
+    status: str = "uploaded"
+
+
+class SplitRequest(BaseModel):
+    strategy: str = "auto"
+    chunk_size: int = 400
+    chunk_overlap: int = 80
+
+
+class ChunkPreview(BaseModel):
+    index: int
+    content: str
+    characters: int
+    metadata: dict = {}
+
+
+class SplitPreviewResponse(BaseModel):
+    document_id: str
+    file_name: str
+    strategy: str
+    chunk_size: int
+    chunk_overlap: int
+    total_chunks: int
+    chunks: list[ChunkPreview]
+
+
+class DocumentIngestResponse(SplitPreviewResponse):
+    status: str = "ingested"
+    total_knowledge_chunks: int
+
+
+class KnowledgeBaseCreateRequest(BaseModel):
+    name: str
+    description: str = ""
+
+
+class KnowledgeBaseUpdateRequest(BaseModel):
+    name: str
+    description: str = ""
+
+
+class KnowledgeBaseSelectRequest(BaseModel):
+    knowledge_base_id: str
+
+
 class StatsResponse(BaseModel):
     total_chunks: int
     llm_model: str

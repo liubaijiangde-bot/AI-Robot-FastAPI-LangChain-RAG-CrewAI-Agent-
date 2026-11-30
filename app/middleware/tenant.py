@@ -1,0 +1,83 @@
+"""租户隔离中间件：基于 JWT 的多租户数据隔离。"""
+from fastapi import Request, HTTPException
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from app.services.auth_jwt import auth_service
+
+
+class TenantMiddleware(BaseHTTPMiddleware):
+    """租户隔离中间件"""
+
+    async def dispatch(self, request: Request, call_next):
+        # 公开端点，无需认证
+        public_paths = [
+            "/health",
+            "/docs",
+            "/redoc",
+            "/openapi.json",
+            "/api/v1/auth/login",
+            "/api/v1/auth/register",
+            "/api/v1/auth/refresh",
+            "/chat.html",
+            "/",
+            "/metrics"
+        ]
+
+        path = request.url.path
+
+        # 跳过公开端点
+        if any(path.startswith(p) for p in public_paths):
+            return await call_next(request)
+
+        # 获取 Authorization header
+        auth_header = request.headers.get("Authorization")
+
+        if not auth_header or not auth_header.startswith("Bearer "):
+            # 开发模式：允许无认证访问
+            if getattr(request.app.state, "dev_mode", True):
+                request.state.tenant_id = "default"
+                request.state.user_id = "dev_user"
+                request.state.role = "admin"
+                return await call_next(request)
+
+            raise HTTPException(status_code=401, detail="缺少认证令牌")
+
+        # 提取令牌
+        token = auth_header[7:]
+
+        # 验证令牌
+        token_data = auth_service.verify_token(token)
+
+        if not token_data:
+            raise HTTPException(status_code=401, detail="无效或过期的令牌")
+
+        # 获取用户信息
+        user = auth_service.get_user(token_data.user_id)
+
+        if not user or not user.is_active:
+            raise HTTPException(status_code=401, detail="用户不存在或已被禁用")
+
+        # 将用户信息注入到请求状态
+        request.state.tenant_id = user.tenant_id
+        request.state.user_id = user.id
+        request.state.user = user
+        request.state.role = user.role
+
+        response = await call_next(request)
+
+        return response
+
+
+def get_current_tenant(request: Request) -> str:
+    """从请求中获取当前租户ID"""
+    return getattr(request.state, "tenant_id", "default")
+
+
+def get_current_user_id(request: Request) -> str:
+    """从请求中获取当前用户ID"""
+    return getattr(request.state, "user_id", "anonymous")
+
+
+def get_current_role(request: Request) -> str:
+    """从请求中获取当前用户角色"""
+    return getattr(request.state, "role", "viewer")

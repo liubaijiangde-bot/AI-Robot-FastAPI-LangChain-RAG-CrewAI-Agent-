@@ -17,3 +17,10 @@ jieba>=0.42
 rank_bm25>=0.2.2
 # 稳定性工程（重试 / 退避）
 tenacity>=9.0
+# JWT 认证
+pyjwt>=2.8
+passlib[bcrypt]>=1.7
+# Prometheus 监控
+prometheus-client>=0.19
+# 邮箱字段校验（schemas 中 EmailStr 依赖）
+email-validator>=2.0

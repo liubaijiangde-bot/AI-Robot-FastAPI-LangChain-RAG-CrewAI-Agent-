@@ -59,6 +59,12 @@ class Settings:
     cache_threshold: float = float(_env("AIROBOT_CACHE_THRESHOLD", "0.75"))
     cache_lexical_threshold: float = float(_env("AIROBOT_CACHE_LEXICAL_THRESHOLD", "0.5"))
     cache_max_entries: int = int(_env("AIROBOT_CACHE_MAX_ENTRIES", "1000"))
+    admin_api_key: str = _env("AIROBOT_ADMIN_API_KEY")
+    editor_api_key: str = _env("AIROBOT_EDITOR_API_KEY")
+    viewer_api_key: str = _env("AIROBOT_VIEWER_API_KEY")
+    jwt_secret_key: str = _env("AIROBOT_JWT_SECRET_KEY")
+    jwt_access_token_expire_minutes: int = int(_env("AIROBOT_JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
+    jwt_refresh_token_expire_days: int = int(_env("AIROBOT_JWT_REFRESH_TOKEN_EXPIRE_DAYS", "7"))
 
 
 settings = Settings()

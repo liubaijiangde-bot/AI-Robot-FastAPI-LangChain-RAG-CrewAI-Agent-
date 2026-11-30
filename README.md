@@ -14,6 +14,7 @@ Spring Cloud / Node.js 后端）通过 HTTP/SSE 集成调用。
 
 ## 目录
 
+- [项目现状（2026-11-30）](#项目现状2026-11-30)
 - [项目定位](#项目定位)
 - [核心能力总览](#核心能力总览)
 - [功能详解](#功能详解)
@@ -31,6 +32,49 @@ Spring Cloud / Node.js 后端）通过 HTTP/SSE 集成调用。
 - [环境变量说明](#环境变量说明)
 - [常见问题](#常见问题)
 - [License](#license)
+
+## 项目现状（2026-11-30）
+
+当前版本 **v2.0.0**。在 v1 的 RAG + 多 Agent + 稳定性工程基础上，新增了一批平台化模块。
+它们的完成度不一，按实际接入情况分三类：
+
+**已接入并可用**
+
+| 模块 | 位置 | 说明 |
+|---|---|---|
+| 多知识库管理 | `app/services/knowledge_bases.py` | 知识库增删改查与切换，目录存于 `data/knowledge_bases.json` |
+| 文档生命周期 | `app/services/persistence.py` | 上传 → 分块预览 → 入库 → 任务查询，元数据存于 `data/airobot.sqlite3` |
+| API Key 角色鉴权 | `app/services/auth.py` | `X-API-Key` 区分 admin / editor / viewer；三个 Key 都未配置时不校验 |
+| JWT 认证 | `app/api/auth.py`、`app/services/auth_jwt.py` | 注册 / 登录 / 刷新 / 当前用户；用户存在内存中，内置演示账号 |
+| 批量导入 | `app/api/batch.py`、`app/services/batch_import.py` | 按目录批量导入，异步任务可查询、可取消 |
+| 数据导出 | `app/api/export.py` | 会话与消息导出为 CSV / JSON / TXT |
+| 插件系统 | `app/api/plugins.py`、`app/plugins/` | 插件列表 / 执行 / 热重载，附示例 `weather_plugin` |
+| Prometheus 指标 | `GET /metrics` | `prometheus-client` 暴露请求与业务指标 |
+| 结构化日志 | `app/services/logging_config.py` | 统一日志格式 |
+| 前端页面 | `/chat.html`、`/admin.html`、`/dashboard` | 用户对话页、管理后台、监控控制台 |
+
+**有代码但未接入主链路**
+
+- 会话持久化（`app/services/session_store.py`）：会话 API 已开放，但对话流程没有写入 SQLite，`/api/v1/sessions` 目前返回空。对话记忆仍走进程内存。
+- 多模型管理（`app/services/model_manager.py`）：启动时初始化，对话链路尚未通过它选择模型。
+- 多租户（`app/middleware/tenant.py`）：中间件会从请求中解析租户与用户，但检索和会话数据没有按租户隔离。
+- Webhook（`app/services/webhooks.py`）：事件触发函数已定义，业务代码中没有调用。
+- 国际化（`app/services/i18n.py`）：加载逻辑已就绪，`locales/` 目录下还没有翻译文件。
+- 数据库脚本（`database/init_sqlite.sql`、`init_postgresql.sql`）：建表脚本已提供，应用当前不使用它们，SQLite 表由代码在首次启动时自动创建。
+
+**生产使用前必须处理**
+
+- 配置 `AIROBOT_JWT_SECRET_KEY`，否则每次重启都会随机生成密钥，已签发的令牌全部失效。
+- JWT 用户保存在内存中，并内置演示账号 `admin / admin123`，上线前需要接入数据库并移除演示账号。
+- 配置 `AIROBOT_*_API_KEY`，否则知识库与文档管理接口不做鉴权。
+
+**验证情况**：在本地 Python 3.11 环境安装 `requirements.txt` 后，`pytest tests` 9 项全部通过；
+服务启动后 `/health`、`/api/v1/stats`、`/api/v1/knowledge-bases`、`/metrics`、`/chat.html`、
+`/admin.html`、`/docs` 均返回 200。未在本次验证中调用真实大模型。
+
+更多专题文档：[QUICKSTART.md](QUICKSTART.md)（快速上手）、[ENV_CONFIG_GUIDE.md](ENV_CONFIG_GUIDE.md)（环境变量）、
+[INTEGRATION_GUIDE.md](INTEGRATION_GUIDE.md)（集成说明）、[README_FEATURES.md](README_FEATURES.md)（新功能说明）、
+[改进方向/](改进方向/)（短板分析与后续规划）。
 
 ## 项目定位
 
@@ -56,6 +100,9 @@ Spring Cloud / Node.js 后端）通过 HTTP/SSE 集成调用。
 | 可观测性 | 实时监控控制台（含用户模拟对话与全链路可视化）、请求链路追踪、运行指标 | `/dashboard`、`/api/v1/traces`、`/api/v1/stats` |
 | 效果评估 | RAGAS 四指标 + LLM-as-Judge + 52 条评测集 | `eval/run_eval.py` |
 | 部署交付 | Docker / docker-compose / GitHub Actions 门禁 | 仓库根目录 |
+| 多知识库 / 文档管理 | 知识库切换、上传预览入库、异步任务 | `/api/v1/knowledge-bases`、`/api/v1/documents/*` |
+| 认证鉴权 | JWT 登录 + `X-API-Key` 角色鉴权 | `/api/v1/auth/*` |
+| 平台扩展 | 批量导入、数据导出、插件、Prometheus 指标 | `/api/v1/batch/*`、`/api/v1/export/*`、`/api/v1/plugins/*`、`/metrics` |
 
 ## 功能详解
 
@@ -255,6 +302,29 @@ Invoke-RestMethod -Uri http://localhost:8000/api/v1/chat -Method Post -Body $bod
 ## 接口文档
 
 > 交互式 API 文档：启动后访问 <http://localhost:8000/docs>（Swagger UI，自动生成）。
+
+### v2.0 新增接口一览
+
+完整参数见 `/docs`。标注 viewer / editor 的接口在配置了 API Key 时需要携带 `X-API-Key`。
+
+| 方法 | 路径 | 说明 | 权限 |
+|---|---|---|---|
+| GET/POST | `/api/v1/knowledge-bases` | 列出 / 创建知识库 | viewer / editor |
+| GET/PUT/DELETE | `/api/v1/knowledge-bases/{id}` | 查看 / 修改 / 删除知识库 | viewer / editor |
+| POST | `/api/v1/knowledge-bases/select` | 切换当前知识库 | editor |
+| GET | `/api/v1/knowledge-bases/{id}/documents` | 知识库下的文档 | viewer |
+| POST | `/api/v1/documents/upload` | 上传文档 | editor |
+| POST | `/api/v1/documents/{id}/preview` | 分块预览 | viewer |
+| POST | `/api/v1/documents/{id}/ingest` | 入库（异步） | editor |
+| GET | `/api/v1/ingestion-jobs/{job_id}` | 入库任务状态 | viewer |
+| DELETE | `/api/v1/documents/{id}` | 删除文档 | editor |
+| GET/DELETE | `/api/v1/sessions`、`/api/v1/sessions/{id}`、`/messages`、`/stats` | 会话管理（尚未写入数据，见项目现状） | viewer / editor |
+| POST | `/api/v1/auth/register`、`/login`、`/refresh` | JWT 注册 / 登录 / 刷新 | 公开 |
+| GET | `/api/v1/auth/me` | 当前用户 | Bearer Token |
+| POST/GET | `/api/v1/batch/import-directory`、`/tasks`、`/tasks/{id}`、`/tasks/{id}/cancel` | 批量导入 | — |
+| GET | `/api/v1/export/sessions`、`/sessions/{id}/messages`、`/sessions/{id}/history` | 数据导出 | — |
+| GET/POST | `/api/v1/plugins/`、`/{name}`、`/execute`、`/{name}/reload` | 插件管理与执行 | — |
+| GET | `/metrics` | Prometheus 指标 | — |
 
 ### GET /health
 
@@ -463,15 +533,25 @@ airobot/
 │   ├── main.py            FastAPI 入口：接口 / 中间件 / SSE / 异常兜底 / 控制台
 │   ├── config.py          环境变量配置（dotenv）
 │   ├── schemas.py         请求/响应模型
+│   ├── api_docs.py        Swagger 文档描述与标签
+│   ├── api/               v2 路由：auth / batch / export / plugins
+│   ├── middleware/        tenant.py 租户解析中间件
+│   ├── plugins/           插件基类与示例插件
 │   ├── agents/            CrewAI 编排（crew.py）与工具集（tools.py）
 │   ├── rag/               loader(解析) / retriever(检索+生成) / lexical(BM25) / fusion(RRF) / reranker
 │   ├── services/          chat(编排) / memory(会话) / resilience(重试) / ratelimit(限流)
 │   │                      / semantic_cache(缓存) / tracing(链路追踪)
-│   └── static/            dashboard.html 可视化控制台
+│   │                      / auth、auth_jwt(鉴权) / knowledge_bases、persistence(知识库与文档元数据)
+│   │                      / batch_import / export / metrics / logging_config / model_manager
+│   │                      / session_store / webhooks / i18n
+│   └── static/            dashboard.html 控制台 / chat.html 对话页 / admin.html 管理后台
 ├── data/                  知识库文件（启动自动导入）与实验输出 CSV
 ├── eval/                  run_eval.py + dataset/qa.jsonl（52 条）+ reports/
 ├── scripts/               检索/分块对比实验、CLI 导入
-├── tests/                 test_stability.py / test_tracing.py 离线单测
+├── database/              SQLite / PostgreSQL 建表脚本（当前未被应用使用）
+├── locales/               i18n 翻译文件目录（当前为空）
+├── 改进方向/              短板分析与后续规划文档
+├── tests/                 test_stability.py / test_tracing.py 离线单测；test_performance.py / locustfile.py 压测
 ├── .github/workflows/     ci.yml（build → test → eval 门禁）
 ├── Dockerfile / docker-compose.yml / docker-compose-milvus.yml / .dockerignore   容器化部署（Milvus 单容器编排）
 ├── start.ps1 / stop.ps1 / start.bat   一键启动/停止（Windows）
@@ -495,6 +575,8 @@ airobot/
 | AIROBOT_RATELIMIT_ENABLED / RATELIMIT_PER_MINUTE | 限流开关与每分钟上限（按 IP，60 秒窗口） |
 | AIROBOT_CACHE_ENABLED / CACHE_THRESHOLD / CACHE_LEXICAL_THRESHOLD / CACHE_MAX_ENTRIES | 语义缓存开关与双门限参数 |
 | AIROBOT_MEMORY_MAX_TURNS / AIROBOT_MEMORY_RETRIEVE_TURNS | 会话记忆保留轮次 / 带入上下文的轮次 |
+| AIROBOT_ADMIN_API_KEY / EDITOR_API_KEY / VIEWER_API_KEY | `X-API-Key` 角色鉴权，三个都为空时不校验 |
+| AIROBOT_JWT_SECRET_KEY / JWT_ACCESS_TOKEN_EXPIRE_MINUTES / JWT_REFRESH_TOKEN_EXPIRE_DAYS | JWT 签名密钥与令牌有效期（密钥为空时每次启动随机生成） |
 | AIROBOT_VECTOR_STORE / MILVUS_URI / MILVUS_TOKEN / MILVUS_COLLECTION / MILVUS_RESET_ON_START | 向量库后端（inmemory/milvus）与 Milvus 连接、集合、启动重置开关 |
 
 ## 常见问题

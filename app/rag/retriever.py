@@ -101,8 +101,55 @@ class KnowledgeBase:
     def bm25_ready(self) -> bool:
         return self._bm25.ready
 
+    def clear(self) -> None:
+        """清空当前进程索引，供切换/删除知识库时使用。"""
+        self._store = build_vector_store()
+        self._bm25 = BM25Index()
+        self._documents = []
+        self.chunk_count = 0
+
     def ingest_text(self, title: str, text: str) -> int:
-        chunks = self._split_text(title, text)
+        return self.ingest_text_with_strategy(title, text)
+
+    def split_text(self, title: str, text: str, strategy: str = "auto",
+                   chunk_size: int | None = None, chunk_overlap: int | None = None) -> List[Document]:
+        """切分文本但不写入向量库，供导入预览和可配置导入使用。"""
+        strategy = (strategy or "auto").lower()
+        size = chunk_size or settings.chunk_size
+        overlap = chunk_overlap if chunk_overlap is not None else settings.chunk_overlap
+        if size < 50 or size > 20_000:
+            raise ValueError("chunk_size 必须在 50 到 20000 之间")
+        if overlap < 0 or overlap >= size:
+            raise ValueError("chunk_overlap 必须大于等于 0 且小于 chunk_size")
+        if strategy == "auto":
+            strategy = "markdown" if title.lower().endswith((".md", ".markdown")) else "recursive"
+        if strategy == "markdown":
+            sections = self._markdown_splitter.split_text(text)
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=size, chunk_overlap=overlap,
+                separators=["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""],
+            )
+            docs = []
+            for section in sections:
+                if len(section.page_content) <= size:
+                    docs.append(section)
+                else:
+                    docs.extend(splitter.split_documents([section]))
+            return docs
+        if strategy in ("recursive", "fixed"):
+            separators = ["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""]
+            if strategy == "fixed":
+                separators = [""]
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=size, chunk_overlap=overlap, separators=separators,
+            )
+            return [Document(page_content=c) for c in splitter.split_text(text)]
+        raise ValueError("不支持的切分策略，支持 auto / markdown / recursive / fixed")
+
+    def ingest_text_with_strategy(self, title: str, text: str, strategy: str = "auto",
+                                  chunk_size: int | None = None,
+                                  chunk_overlap: int | None = None) -> int:
+        chunks = self.split_text(title, text, strategy, chunk_size, chunk_overlap)
         docs = [
             Document(
                 page_content=c.page_content,
@@ -139,8 +186,10 @@ class KnowledgeBase:
                 docs.extend(self._splitter.split_documents([section]))
         return docs
 
-    def ingest_file(self, path: Path) -> int:
-        return self.ingest_text(path.name, parse_file(path))
+    def ingest_file(self, path: Path, strategy: str = "auto", chunk_size: int | None = None,
+                    chunk_overlap: int | None = None) -> int:
+        return self.ingest_text_with_strategy(path.name, parse_file(path), strategy,
+                                              chunk_size, chunk_overlap)
 
     def search(self, query: str, top_k: int | None = None) -> List[Document]:
         """混合检索：向量 + BM25 -> RRF 融合 -> bge-reranker 重排。"""
@@ -231,6 +280,27 @@ class KnowledgeBase:
 
 
 kb = KnowledgeBase()
+_kb_instances = {"default": kb}
+_active_kb_id = "default"
+
+
+def get_kb(kb_id: str | None = None) -> KnowledgeBase:
+    """Return an isolated KnowledgeBase instance for a knowledge-base id."""
+    global _active_kb_id
+    key = kb_id or _active_kb_id
+    if key not in _kb_instances:
+        _kb_instances[key] = KnowledgeBase()
+    return _kb_instances[key]
+
+
+def select_kb(kb_id: str) -> KnowledgeBase:
+    global _active_kb_id
+    _active_kb_id = kb_id
+    return get_kb(kb_id)
+
+
+def get_active_kb() -> KnowledgeBase:
+    return get_kb()
 
 
 RAG_PROMPT = ChatPromptTemplate.from_messages([
@@ -244,10 +314,11 @@ RAG_PROMPT = ChatPromptTemplate.from_messages([
 
 def answer_with_rag(query: str, llm=None, history=None) -> Tuple[str, List[str]]:
     """检索 -> 生成，返回 (回答, 来源列表)。"""
-    if kb.chunk_count == 0:
+    active = get_active_kb()
+    if active.chunk_count == 0:
         return ("知识库为空，请先通过 POST /api/v1/ingest 或 scripts/ingest.py 导入资料。", [])
     llm = llm or build_llm()
-    docs = kb.search(query)
+    docs = active.search(query)
     context = "\n\n".join(d.page_content for d in docs)
     chain = RAG_PROMPT | llm | StrOutputParser()
     answer = invoke_with_retry(
@@ -258,10 +329,11 @@ def answer_with_rag(query: str, llm=None, history=None) -> Tuple[str, List[str]]
 
 async def aanswer_with_rag(query: str, llm=None, history=None) -> Tuple[str, List[str]]:
     """异步版：检索（线程池）+ 生成（ainvoke），供 async 接口使用，避免阻塞事件循环。"""
-    if kb.chunk_count == 0:
+    active = get_active_kb()
+    if active.chunk_count == 0:
         return ("知识库为空，请先通过 POST /api/v1/ingest 或 scripts/ingest.py 导入资料。", [])
     llm = llm or build_llm()
-    docs = await asyncio.to_thread(kb.search, query)
+    docs = await asyncio.to_thread(active.search, query)
     context = "\n\n".join(d.page_content for d in docs)
     chain = RAG_PROMPT | llm | StrOutputParser()
     from app.services.resilience import ainvoke_with_retry

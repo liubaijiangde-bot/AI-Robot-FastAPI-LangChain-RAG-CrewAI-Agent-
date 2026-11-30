@@ -11,3 +11,16 @@ data/uploads/
 .idea/
 .vscode/
 .DS_Store
+
+# 运行时数据（启动后自动生成）
+data/*.sqlite3
+data/knowledge_bases.json
+sessionStore/
+app/sessionStore/
+exports/*
+!exports/.gitkeep
+logs/
+# 其他工具（Nacos/Tomcat/Vite）误落在项目目录的产物
+work/
+derby.log
+.claude/

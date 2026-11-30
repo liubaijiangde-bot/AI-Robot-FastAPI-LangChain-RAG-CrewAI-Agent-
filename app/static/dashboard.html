@@ -153,6 +153,30 @@ tr:hover td{background:#1a2130}
   </section>
 
   <section>
+    <h2>🗂️ 知识库管理 <span class="tag">创建、查看、编辑、删除并切换当前知识库</span></h2>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <input id="kbName" class="session-input" placeholder="知识库名称">
+      <input id="kbDesc" class="session-input" placeholder="知识库描述">
+      <button class="btn" onclick="createKB()">创建知识库</button>
+      <button class="btn ghost" onclick="loadKBs()">刷新列表</button>
+    </div>
+    <div id="kbList" style="margin-top:10px"></div>
+  </section>
+
+  <section>
+    <h2>📥 RAG 文档导入 <span class="tag">保存原文 → 选择切分 → 预览 → 向量入库</span></h2>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:end">
+      <label class="mono">文档文件<br><input id="docFile" type="file" accept=".pdf,.docx,.md,.markdown,.txt" style="margin-top:6px"></label>
+      <button class="btn" onclick="uploadDoc()">上传并解析</button>
+      <label class="mono">切分策略<select id="splitStrategy" class="session-input"><option value="auto">自动（Markdown 按标题）</option><option value="markdown">Markdown 标题</option><option value="recursive">递归语义</option><option value="fixed">固定长度</option></select></label>
+      <label class="mono">分块大小 / 重叠<br><input id="chunkSize" class="session-input" type="number" value="400" min="50"><input id="chunkOverlap" class="session-input" type="number" value="80" min="0" style="width:100px"></label>
+    </div>
+    <div id="docStatus" class="mono" style="margin-top:10px">尚未上传文档</div>
+    <div id="docPreview" style="margin-top:10px;max-height:260px;overflow:auto"></div>
+    <button id="ingestDocBtn" class="btn" style="display:none;margin-top:10px" onclick="ingestDoc()">确认切分并写入向量库</button>
+  </section>
+
+  <section>
     <h2>📡 实时执行监控 <span class="tag" id="traceCount">3 秒自动刷新</span></h2>
     <table>
       <thead><tr>
@@ -396,6 +420,45 @@ function useSug(el){
   document.getElementById("chatInput").value=el.textContent;
   sendChat();
 }
+let uploadedDocumentId="";
+let activeKB="";
+async function loadKBs(){
+  const r=await fetch("/api/v1/knowledge-bases"), d=await r.json(); activeKB=d.active_id;
+  document.getElementById("kbList").innerHTML=d.items.map(k=>`<div class="feat" style="margin-bottom:6px"><div class="t">${escHtml(k.name)} ${k.active?"<span class='chip knowledge'>当前</span>":""}</div><div class="d">${escHtml(k.description||"暂无描述")} · ${k.chunk_count||0} 个分块<br><button class="btn ghost" onclick="selectKB('${k.id}')">切换</button> <button class="btn ghost" onclick="editKB('${k.id}','${escHtml(k.name)}','${escHtml(k.description||"")}')">编辑</button> <button class="btn ghost" onclick="deleteKB('${k.id}')">删除</button></div></div>`).join("");
+}
+async function createKB(){const name=document.getElementById("kbName").value.trim();if(!name)return;await fetch("/api/v1/knowledge-bases",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name,description:document.getElementById("kbDesc").value})});document.getElementById("kbName").value="";loadKBs();}
+async function selectKB(id){const r=await fetch("/api/v1/knowledge-bases/select",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({knowledge_base_id:id})});const d=await r.json();document.getElementById("docStatus").textContent=d.warning||"知识库已切换";loadKBs();}
+async function editKB(id,name,desc){const n=prompt("知识库名称",name);if(!n)return;const d=prompt("知识库描述",desc)||"";await fetch(`/api/v1/knowledge-bases/${id}`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:n,description:d})});loadKBs();}
+async function deleteKB(id){if(!confirm("确认删除此知识库？"))return;const r=await fetch(`/api/v1/knowledge-bases/${id}`,{method:"DELETE"});const d=await r.json();if(!r.ok)alert(d.detail||"删除失败");loadKBs();}
+function splitOptions(){return {strategy:document.getElementById("splitStrategy").value,
+  chunk_size:Number(document.getElementById("chunkSize").value||400),
+  chunk_overlap:Number(document.getElementById("chunkOverlap").value||80)};}
+async function uploadDoc(){
+  const file=document.getElementById("docFile").files[0];
+  if(!file){document.getElementById("docStatus").textContent="请先选择文档";return;}
+  const fd=new FormData(); fd.append("file",file);
+  const r=await fetch("/api/v1/documents/upload",{method:"POST",body:fd});
+  const data=await r.json(); if(!r.ok){document.getElementById("docStatus").textContent=data.detail||"上传失败";return;}
+  uploadedDocumentId=data.document_id; document.getElementById("docStatus").textContent=`已保存 ${data.file_name}，正在生成切分预览…`;
+  await previewDoc(); document.getElementById("ingestDocBtn").style.display="inline-block";
+}
+async function previewDoc(){
+  if(!uploadedDocumentId)return;
+  const r=await fetch(`/api/v1/documents/${uploadedDocumentId}/preview`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(splitOptions())});
+  const data=await r.json(); if(!r.ok){document.getElementById("docStatus").textContent=data.detail||"预览失败";return;}
+  document.getElementById("docStatus").textContent=`共 ${data.total_chunks} 个分块，策略：${data.strategy}`;
+  document.getElementById("docPreview").innerHTML=data.chunks.map(c=>`<div class="feat"><div class="t">#${c.index+1} · ${c.characters} 字</div><div class="d">${escHtml(c.content)}</div></div>`).join("");
+}
+async function ingestDoc(){
+  if(!uploadedDocumentId)return;
+  const r=await fetch(`/api/v1/documents/${uploadedDocumentId}/ingest`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(splitOptions())});
+  const data=await r.json(); if(!r.ok){document.getElementById("docStatus").textContent=data.detail||"入库失败";return;}
+  document.getElementById("docStatus").textContent="导入任务已提交，正在后台处理…";
+  const poll=async()=>{const j=await fetch(`/api/v1/ingestion-jobs/${data.job_id}`).then(x=>x.json());document.getElementById("docStatus").textContent=`导入状态：${j.status}（${j.progress||0}%）`;if(j.status==="queued"||j.status==="processing")setTimeout(poll,800);else {if(j.status==="completed")document.getElementById("docStatus").textContent=`入库完成：${j.result.chunks||0} 个分块`;else document.getElementById("docStatus").textContent=`导入失败：${j.error||"未知错误"}`;refresh(true);}}; poll();
+}
+document.getElementById("splitStrategy").addEventListener("change",previewDoc);
+document.getElementById("chunkSize").addEventListener("change",previewDoc);
+document.getElementById("chunkOverlap").addEventListener("change",previewDoc);
 async function refresh(manual){
   try{
     const [s,t]=await Promise.all([
@@ -415,6 +478,7 @@ async function refresh(manual){
 }
 document.getElementById("chatSugs").innerHTML=SUGS.map(s=>`<span class="sug" onclick="useSug(this)">${escHtml(s)}</span>`).join("");
 document.getElementById("chatInput").addEventListener("keydown",e=>{if(e.key==="Enter")sendChat();});
+loadKBs();
 resetPipe();
 refresh(true);
 setInterval(()=>refresh(false),3000);

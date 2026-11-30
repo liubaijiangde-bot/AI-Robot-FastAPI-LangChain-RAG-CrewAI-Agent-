@@ -15,7 +15,7 @@ from langchain_openai import ChatOpenAI
 
 from app.agents.tools import CREW_TOOLS_READY, query_order
 from app.config import settings
-from app.rag.retriever import aanswer_with_rag, kb
+from app.rag.retriever import aanswer_with_rag, get_active_kb
 from app.services.resilience import ainvoke_with_retry
 from app.services.semantic_cache import semantic_cache
 from app.services.memory import format_history, memory
@@ -94,7 +94,7 @@ async def chat(message: str, session_id: str = "default") -> dict:
     query_vec = None
     if settings.cache_enabled and settings.embedding_api_key and not memory.get_messages(session_id):
         t_cache = time.perf_counter()
-        query_vec = await asyncio.to_thread(kb.embed_query, message)
+        query_vec = await asyncio.to_thread(get_active_kb().embed_query, message)
         cached = semantic_cache.get(query_vec, message)
         entry["cache_lookup_ms"] = round((time.perf_counter() - t_cache) * 1000, 1)
         entry["cache_checked"] = True

@@ -1,8 +1,50 @@
-# ============ 可选能力（按需安装，未安装时系统自动降级） ============
-# 多智能体编排：未安装时自动降级为内置 LangChain 路由；1.15+ 需显式安装 crewai-tools
-crewai[tools]>=1.15.0
-# bge-reranker 重排：会拉入 torch（体积大）；未安装时检索保留 RRF 融合顺序
-sentence-transformers>=5.0
+# ============ 可选高级功能（按需安装） ============
 
-# Milvus 向量库（AIROBOT_VECTOR_STORE=milvus 时使用；会拉入 pymilvus）
-langchain-milvus>=0.1.0
+# 多智能体（CrewAI）
+crewai>=0.86
+crewai-tools>=0.17
+
+# 语义重排（bge-reranker，包含 PyTorch，体积大）
+sentence-transformers>=3.0
+torch>=2.0
+
+# JWT 认证
+pyjwt>=2.8
+passlib[bcrypt]>=1.7
+
+# Prometheus 监控（已添加到主 requirements.txt）
+# prometheus-client>=0.19
+
+# 性能测试
+locust>=2.15
+httpx>=0.28  # 已在主依赖中
+
+# 数据库（如需切换到 PostgreSQL/MySQL）
+# psycopg2-binary>=2.9  # PostgreSQL
+# pymysql>=1.1          # MySQL
+# sqlalchemy>=2.0       # ORM
+# alembic>=1.13         # 数据库迁移
+
+# Redis（如需 Redis 缓存/会话/限流）
+# redis>=5.0
+# redis-om>=0.2
+
+# 消息队列（异步任务）
+# celery>=5.3
+# redis>=5.0  # Celery broker
+
+# Excel 导出
+# openpyxl>=3.1
+
+# 高级 NLP
+# spacy>=3.7
+# jieba>=0.42  # 已在主依赖中
+
+# 向量数据库（已在主依赖中有 Milvus 支持）
+# chromadb>=0.4
+# qdrant-client>=1.7
+
+# 可观测性
+# opentelemetry-api>=1.20
+# opentelemetry-sdk>=1.20
+# opentelemetry-instrumentation-fastapi>=0.41b0
