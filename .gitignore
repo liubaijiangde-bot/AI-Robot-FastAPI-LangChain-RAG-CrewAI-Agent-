@@ -23,4 +23,7 @@ logs/
 # 其他工具（Nacos/Tomcat/Vite）误落在项目目录的产物
 work/
 derby.log
+.applytest.txt
+.srv_*.log
+vite.log
 .claude/

@@ -65,6 +65,23 @@ class Settings:
     jwt_secret_key: str = _env("AIROBOT_JWT_SECRET_KEY")
     jwt_access_token_expire_minutes: int = int(_env("AIROBOT_JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
     jwt_refresh_token_expire_days: int = int(_env("AIROBOT_JWT_REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+    # 运行模式与安全配置
+    dev_mode: bool = _env("AIROBOT_DEV_MODE", "true").lower() == "true"
+    cors_origins: str = _env("AIROBOT_CORS_ORIGINS", "*")
+    batch_import_root: str = _env("AIROBOT_BATCH_IMPORT_ROOT", "")
+    # 会话内存缓存防泄漏配置
+    memory_ttl_seconds: int = int(_env("AIROBOT_MEMORY_TTL_SECONDS", "3600"))
+    memory_max_sessions: int = int(_env("AIROBOT_MEMORY_MAX_SESSIONS", "1000"))
+    # 多轮 Query 改写（指代消解）
+    query_rewrite_enabled: bool = _env("AIROBOT_QUERY_REWRITE_ENABLED", "true").lower() == "true"
+    # P2：编排模式（router | native | crew）、安全护栏、Redis 分布式状态、Langfuse 可观测性
+    agent_mode: str = _env("AIROBOT_AGENT_MODE", "router").lower()
+    guardrails_enabled: bool = _env("AIROBOT_GUARDRAILS_ENABLED", "true").lower() == "true"
+    redis_url: str = _env("AIROBOT_REDIS_URL", "")
+    session_backend: str = _env("AIROBOT_SESSION_BACKEND", "sqlite").lower()
+    langfuse_public_key: str = _env("AIROBOT_LANGFUSE_PUBLIC_KEY", "")
+    langfuse_secret_key: str = _env("AIROBOT_LANGFUSE_SECRET_KEY", "")
+    langfuse_host: str = _env("AIROBOT_LANGFUSE_HOST", "https://cloud.langfuse.com")
 
 
 settings = Settings()

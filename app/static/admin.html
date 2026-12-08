@@ -190,19 +190,24 @@
         async function loadStats() {
             try {
                 const stats = await fetch('/api/v1/stats').then(r => r.json());
-                document.getElementById('statChunks').textContent = stats.knowledge_base?.total_chunks || 0;
+                document.getElementById('statChunks').textContent = stats.total_chunks || 0;
 
-                const kbList = await fetch('/api/v1/knowledge-bases').then(r => r.json());
+                const kbData = await fetch('/api/v1/knowledge-bases').then(r => r.json());
+                const kbList = kbData.items || [];
+                currentKbId = kbData.active_id || 'default';
                 document.getElementById('statKbCount').textContent = kbList.length;
 
-                const docs = await fetch('/api/v1/documents').then(r => r.json());
+                const docData = await fetch('/api/v1/documents').then(r => r.json());
+                const docs = docData.items || [];
                 document.getElementById('statDocs').textContent = docs.length;
 
                 const traces = await fetch('/api/v1/traces?limit=1000').then(r => r.json());
+                const entries = traces.entries || [];
                 const today = new Date().toDateString();
-                const todayCount = traces.traces?.filter(t =>
-                    new Date(t.timestamp * 1000).toDateString() === today
-                ).length || 0;
+                const todayCount = entries.filter(t => {
+                    const ts = t.ts || t.timestamp;
+                    return ts && new Date(ts * 1000).toDateString() === today;
+                }).length || entries.length;
                 document.getElementById('statRequests').textContent = todayCount;
             } catch (error) {
                 console.error('加载统计数据失败:', error);
@@ -211,7 +216,10 @@
 
         async function loadKnowledgeBases() {
             try {
-                const kbs = await fetch('/api/v1/knowledge-bases').then(r => r.json());
+                const kbData = await fetch('/api/v1/knowledge-bases').then(r => r.json());
+                const kbs = kbData.items || [];
+                const activeId = kbData.active_id || 'default';
+                currentKbId = activeId;
                 const listDiv = document.getElementById('kbList');
 
                 if (kbs.length === 0) {
@@ -219,26 +227,28 @@
                     return;
                 }
 
-                listDiv.innerHTML = kbs.map(kb => `
-                    <div class="kb-item ${kb.active ? 'active' : ''}">
+                listDiv.innerHTML = kbs.map(kb => {
+                    const isActive = kb.id === activeId;
+                    return `
+                    <div class="kb-item ${isActive ? 'active' : ''}">
                         <div class="kb-info">
                             <h3>
                                 ${kb.name}
-                                ${kb.active ? '<span class="badge active">当前使用</span>' : ''}
+                                ${isActive ? '<span class="badge active">当前使用</span>' : ''}
                             </h3>
                             <p>${kb.description || '无描述'}</p>
                             <div class="kb-meta">
-                                <span>📦 ${kb.chunk_count || 0} 个分块</span>
-                                <span>🕒 ${new Date(kb.updated_at * 1000).toLocaleString('zh-CN')}</span>
+                                <span>🆔 ${kb.id}</span>
+                                <span>🕒 ${kb.updated_at ? new Date(kb.updated_at * 1000).toLocaleString('zh-CN') : '-'}</span>
                             </div>
                         </div>
                         <div class="kb-actions">
-                            ${!kb.active ? `<button class="btn btn-success" onclick="selectKb('${kb.id}')">切换</button>` : ''}
-                            <button class="btn btn-secondary" onclick="editKb('${kb.id}', '${kb.name}', '${kb.description}')">编辑</button>
-                            ${kbs.length > 1 ? `<button class="btn btn-danger" onclick="deleteKb('${kb.id}', '${kb.name}')">删除</button>` : ''}
+                            ${!isActive ? `<button class="btn btn-success" onclick="selectKb('${kb.id}')">切换</button>` : ''}
+                            <button class="btn btn-secondary" onclick="editKb('${kb.id}', '${(kb.name || '').replace(/'/g, "\\'")}', '${(kb.description || '').replace(/'/g, "\\'")}')">编辑</button>
+                            ${kbs.length > 1 ? `<button class="btn btn-danger" onclick="deleteKb('${kb.id}', '${(kb.name || '').replace(/'/g, "\\'")}')">删除</button>` : ''}
                         </div>
                     </div>
-                `).join('');
+                `}).join('');
             } catch (error) {
                 showToast('加载知识库失败', 'error');
                 console.error(error);
@@ -247,7 +257,8 @@
 
         async function loadDocuments() {
             try {
-                const docs = await fetch('/api/v1/documents').then(r => r.json());
+                const docData = await fetch('/api/v1/documents').then(r => r.json());
+                const docs = (docData.items || []).filter(d => d.status !== 'deleted');
                 const listDiv = document.getElementById('documentList');
 
                 if (docs.length === 0) {
@@ -260,6 +271,7 @@
                         <thead>
                             <tr style="border-bottom: 2px solid #e0e0e0; text-align: left;">
                                 <th style="padding: 12px;">文档名称</th>
+                                <th style="padding: 12px;">状态</th>
                                 <th style="padding: 12px;">分块数</th>
                                 <th style="padding: 12px;">上传时间</th>
                                 <th style="padding: 12px;">操作</th>
@@ -268,11 +280,12 @@
                         <tbody>
                             ${docs.map(doc => `
                                 <tr style="border-bottom: 1px solid #f0f0f0;">
-                                    <td style="padding: 12px;">${doc.name}</td>
-                                    <td style="padding: 12px;">${doc.chunks || 0}</td>
-                                    <td style="padding: 12px;">${new Date(doc.uploaded_at * 1000).toLocaleString('zh-CN')}</td>
+                                    <td style="padding: 12px;">${doc.file_name || doc.name || '-'}</td>
+                                    <td style="padding: 12px;">${doc.status || '-'}</td>
+                                    <td style="padding: 12px;">${doc.chunk_count || 0}</td>
+                                    <td style="padding: 12px;">${doc.created_at ? new Date(doc.created_at * 1000).toLocaleString('zh-CN') : '-'}</td>
                                     <td style="padding: 12px;">
-                                        <button class="btn btn-danger" onclick="deleteDocument('${doc.id}', '${doc.name}')">删除</button>
+                                        <button class="btn btn-danger" onclick="deleteDocument('${doc.id}', '${(doc.file_name || '').replace(/'/g, "\\'")}')">删除</button>
                                     </td>
                                 </tr>
                             `).join('')}
@@ -352,9 +365,16 @@
 
         async function selectKb(id) {
             try {
-                await fetch(`/api/v1/knowledge-bases/${id}/select`, {method: 'POST'});
+                const res = await fetch('/api/v1/knowledge-bases/select', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({knowledge_base_id: id})
+                });
+                if (!res.ok) throw new Error(await res.text());
                 showToast('知识库已切换', 'success');
                 loadKnowledgeBases();
+                loadDocuments();
+                loadStats();
             } catch (error) {
                 showToast('切换失败', 'error');
             }

@@ -17,6 +17,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, RedirectResponse
 
 # 原有导入
@@ -27,8 +28,8 @@ from app.schemas import (ChatRequest, ChatResponse, DocumentIngestResponse,
                          DocumentUploadResponse, IngestResponse, SplitPreviewResponse,
                          SplitRequest, ChunkPreview, StatsResponse, KnowledgeBaseCreateRequest,
                          KnowledgeBaseUpdateRequest, KnowledgeBaseSelectRequest)
-from app.rag.loader import parse_file
-from app.services.chat import CHAT_PROMPT, chat, classify_intent
+from app.rag.loader import SUPPORTED_EXTENSIONS, parse_file
+from app.services.chat import chat, chat_stream_events
 from app.services.ratelimit import limiter
 from app.services.semantic_cache import semantic_cache
 from app.services.tracing import traces
@@ -37,7 +38,7 @@ from app.services.persistence import metadata
 from app.services.auth import require_role, require_editor
 
 # 新增：租户隔离中间件
-from app.middleware.tenant import TenantMiddleware
+from app.middleware.tenant import TenantMiddleware, get_current_user_id
 
 # 新增：多模型管理
 from app.services.model_manager import model_manager, init_model_manager_from_config
@@ -52,7 +53,13 @@ from app.plugins.base import plugin_manager
 from app.services.logging_config import setup_logging
 
 # 新增：Prometheus 指标
-from app.services.metrics import metrics_endpoint
+from app.services.metrics import (
+    MetricsMiddleware,
+    kb_chunks_gauge,
+    kb_count_gauge,
+    metrics_endpoint,
+    ratelimit_counter,
+)
 
 # 新增：API 路由
 from app.api.auth import router as auth_router
@@ -142,6 +149,7 @@ async def lifespan(_: FastAPI):
     yield
 
     logger.info("AI Robot 服务正在关闭...")
+    jobs_executor.shutdown(wait=False)
 
 
 app = FastAPI(
@@ -152,11 +160,24 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# CORS 中间件
+_cors_origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials="*" not in _cors_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 # 添加租户隔离中间件
 app.add_middleware(TenantMiddleware)
 
-# 设置开发模式（生产环境改为 False）
-app.state.dev_mode = True
+# 添加 Prometheus HTTP 指标采集中间件
+app.add_middleware(MetricsMiddleware)
+
+# 开发模式由环境变量 AIROBOT_DEV_MODE 控制
+app.state.dev_mode = settings.dev_mode
 
 # 注册新的 API 路由
 app.include_router(auth_router)
@@ -184,6 +205,7 @@ async def rate_limit_middleware(request: Request, call_next):
             and request.url.path not in ("/api/v1/stats", "/api/v1/traces")):
         client_ip = request.client.host if request.client else "unknown"
         if not limiter.allow(client_ip):
+            ratelimit_counter.inc()
             logger.warning("限流拦截: %s %s from %s", request.method, request.url.path, client_ip)
             traces.record({"message": f"{request.method} {request.url.path}",
                            "session_id": client_ip, "intent": "ratelimited",
@@ -232,6 +254,11 @@ def admin_ui():
 @app.get("/metrics")
 def metrics():
     """Prometheus 指标端点"""
+    try:
+        kb_chunks_gauge.set(get_active_kb().chunk_count)
+        kb_count_gauge.set(len(catalog.list()))
+    except Exception:
+        pass
     return metrics_endpoint()
 
 
@@ -343,9 +370,10 @@ def delete_knowledge_base(knowledge_base_id: str, _auth=Depends(require_editor))
         catalog.delete(knowledge_base_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # 当前实现的向量索引是进程内索引，删除/切换后清空当前索引，避免串库。
+    # 当前实现的向量索引是进程内索引，删除/切换后清空当前索引并失效缓存，避免串库。
     if was_active:
         get_active_kb().clear()
+    semantic_cache.invalidate(knowledge_base_id)
     for path in metadata.delete_documents_for_kb(knowledge_base_id):
         Path(path).unlink(missing_ok=True)
     return {"deleted": True, "active_id": catalog.active_id}
@@ -358,6 +386,12 @@ def select_knowledge_base(req: KnowledgeBaseSelectRequest, _auth=Depends(require
         raise HTTPException(status_code=404, detail="知识库不存在")
     select_kb(req.knowledge_base_id)
     return {"active_id": catalog.active_id, "knowledge_base": item}
+
+
+@app.get("/api/v1/documents")
+def list_active_documents(_auth=Depends(require_role)):
+    """返回当前激活知识库的文档列表（供管理后台使用）。"""
+    return {"items": metadata.list_documents(catalog.active_id), "knowledge_base_id": catalog.active_id}
 
 
 @app.get("/dashboard")
@@ -374,44 +408,57 @@ def traces_api(limit: int = 50):
 
 
 @app.post("/api/v1/ingest", response_model=IngestResponse)
-async def ingest(file: UploadFile = File(...)):
+async def ingest(file: UploadFile = File(...), _auth=Depends(require_editor)):
     if not settings.embedding_api_key:
         raise HTTPException(status_code=400, detail="未配置 AIROBOT_EMBEDDING_API_KEY，无法向量化入库")
     suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in (".pdf", ".docx", ".md", ".txt", ".markdown"):
-        raise HTTPException(status_code=400, detail="仅支持 pdf / docx / md / txt")
+    if suffix not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"仅支持 {' / '.join(e.lstrip('.') for e in SUPPORTED_EXTENSIONS)}")
     content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="不能上传空文件")
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="文件不能超过 20MB")
+    active_kb = get_active_kb()
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(content)
         tmp_path = Path(tmp.name)
     try:
-        chunks = get_active_kb().ingest_file(tmp_path)
+        chunks = await asyncio.to_thread(active_kb.ingest_file, tmp_path)
+        semantic_cache.invalidate(active_kb.kb_id)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"解析失败: {exc}") from exc
     finally:
         tmp_path.unlink(missing_ok=True)
     return IngestResponse(file_name=file.filename or "unknown",
-                          chunks=chunks, total_chunks=get_active_kb().chunk_count)
+                          chunks=chunks, total_chunks=active_kb.chunk_count)
 
 
 @app.post("/api/v1/documents/upload", response_model=DocumentUploadResponse)
 async def upload_document(file: UploadFile = File(...), _auth=Depends(require_editor)):
     """保存原始文档；切分和向量化由 preview/ingest 两步完成。"""
     suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in (".pdf", ".docx", ".md", ".txt", ".markdown"):
-        raise HTTPException(status_code=400, detail="仅支持 pdf / docx / md / txt")
+    if suffix not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"仅支持 {' / '.join(e.lstrip('.') for e in SUPPORTED_EXTENSIONS)}")
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="不能上传空文件")
     if len(content) > 20 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="文件不能超过 20MB")
+    digest = hashlib.sha256(content).hexdigest()
+    existing = metadata.find_document_by_sha256(catalog.active_id, digest)
+    if existing:
+        return DocumentUploadResponse(
+            document_id=existing["id"],
+            file_name=existing["file_name"],
+            file_size=existing["file_size"],
+        )
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     document_id = uuid.uuid4().hex
     original_name = Path(file.filename or f"document{suffix}").name
     safe_name = re.sub(r"[^0-9A-Za-z._-]+", "_", original_name)[:120]
     path = UPLOAD_DIR / f"{document_id}__{safe_name}"
     path.write_bytes(content)
-    digest = hashlib.sha256(content).hexdigest()
     metadata.add_document({"id": document_id, "knowledge_base_id": catalog.active_id,
                            "file_name": _original_name(path), "path": str(path),
                            "file_size": len(content), "sha256": digest, "status": "uploaded",
@@ -452,7 +499,11 @@ async def ingest_document(document_id: str, req: SplitRequest, _auth=Depends(req
             metadata.update_job(job_id, status="processing", progress=10)
             text, docs, chunks = _split_response(document_id, path, req, target_kb)
             metadata.update_job(job_id, progress=35)
-            target_kb.ingest_text_with_strategy(_original_name(path), text, req.strategy, req.chunk_size, req.chunk_overlap)
+            target_kb.ingest_text_with_strategy(
+                _original_name(path), text, req.strategy, req.chunk_size, req.chunk_overlap,
+                document_id=document_id,
+            )
+            semantic_cache.invalidate(target_kb.kb_id)
             metadata.update_job(job_id, status="completed", progress=100, result={"chunks": len(docs)})
             metadata.update_document(document_id, status="indexed", chunk_count=len(docs))
         except Exception as exc:
@@ -484,16 +535,21 @@ def delete_document(document_id: str, _auth=Depends(require_editor)):
     row = metadata.document(document_id)
     if not row:
         raise HTTPException(status_code=404, detail="文档不存在")
+    kb_id = row["knowledge_base_id"]
+    removed_chunks = 0
     try:
         Path(row["path"]).unlink(missing_ok=True)
+        removed_chunks = get_kb(kb_id).delete_document(document_id=document_id, title=row["file_name"])
+        semantic_cache.invalidate(kb_id)
     finally:
         metadata.update_document(document_id, status="deleted")
-    return {"deleted": True, "document_id": document_id}
+    return {"deleted": True, "document_id": document_id, "removed_chunks": removed_chunks}
 
 
 @app.post("/api/v1/chat", response_model=ChatResponse)
-async def chat_ep(req: ChatRequest):
-    result = await chat(req.message, req.session_id)
+async def chat_ep(req: ChatRequest, request: Request):
+    user_id = get_current_user_id(request)
+    result = await chat(req.message, req.session_id, user_id=user_id)
     return ChatResponse(
         reply=result["reply"],
         intent=result.get("intent"),
@@ -509,8 +565,8 @@ def _sse(payload: dict) -> str:
 
 
 @app.post("/api/v1/chat/stream")
-async def chat_stream(req: ChatRequest):
-    """SSE 流式对话：意图 -> (RAG/闲聊) 逐 token 输出；订单查询整段返回；带会话记忆。"""
+async def chat_stream(req: ChatRequest, request: Request):
+    """SSE 流式对话：复用统一编排服务，支持多轮 Query 改写、持久化记忆与语义缓存。"""
 
     async def _error(message: str):
         yield _sse({"type": "token", "content": message})
@@ -520,146 +576,10 @@ async def chat_stream(req: ChatRequest):
         return StreamingResponse(_error("未配置 AIROBOT_LLM_API_KEY，请复制 .env.example 为 .env。"),
                                  media_type="text/event-stream")
 
-    from langchain_core.output_parsers import StrOutputParser
-
-    from app.agents.tools import query_order
-    from app.rag.retriever import RAG_PROMPT, build_llm
-    from app.services.memory import memory
+    user_id = get_current_user_id(request)
 
     async def gen():
-        t_start = time.perf_counter()
-        entry = {"message": req.message[:80], "session_id": req.session_id,
-                 "status": 200, "engine": "sse"}
-        try:
-            yield _sse({"type": "stage", "stage": "rate_limit",
-                        "msg": "限流检查通过，请求进入服务", "ms": 0.0, "ok": True})
-            history = memory.get_messages(req.session_id)
-            query_vec = None
-            if settings.cache_enabled and settings.embedding_api_key and not history:
-                t_cache = time.perf_counter()
-                yield _sse({"type": "stage", "stage": "cache", "msg": "语义缓存查询中…", "ms": 0.0})
-                query_vec = await asyncio.to_thread(get_active_kb().embed_query, req.message)
-                cached = semantic_cache.get(query_vec, req.message)
-                cache_ms = round((time.perf_counter() - t_cache) * 1000, 1)
-                entry["cache_lookup_ms"] = cache_ms
-                entry["cache_checked"] = True
-                if cached is not None:
-                    entry.update(cache_hit=True, intent=cached.get("intent"), tokens=1,
-                                 total_ms=round((time.perf_counter() - t_start) * 1000, 1))
-                    traces.record(entry)
-                    yield _sse({"type": "stage", "stage": "cache", "msg": "语义缓存命中，直接返回",
-                                "ms": cache_ms, "hit": True, "ok": True})
-                    yield _sse({"type": "intent", "intent": cached.get("intent")})
-                    yield _sse({"type": "token", "content": cached["reply"]})
-                    yield _sse({"type": "stage", "stage": "write", "msg": "命中缓存，无需写入",
-                                "ms": 0.0, "ok": True})
-                    yield _sse({"type": "done", "cache_hit": True, "intent": cached.get("intent"),
-                                "sources": cached.get("sources", []),
-                                "total_ms": entry["total_ms"]})
-                    return
-                yield _sse({"type": "stage", "stage": "cache", "msg": "语义缓存未命中", "ms": cache_ms,
-                            "hit": False, "ok": True})
-            else:
-                reason = "未开启" if not (settings.cache_enabled and settings.embedding_api_key) else "多轮会话，跳过缓存"
-                yield _sse({"type": "stage", "stage": "cache", "msg": f"跳过语义缓存（{reason}）",
-                            "ms": 0.0, "ok": True, "skipped": True})
-            t_intent = time.perf_counter()
-            intent = await classify_intent(req.message)
-            intent_ms = round((time.perf_counter() - t_intent) * 1000, 1)
-            entry["intent_ms"] = intent_ms
-            entry["intent"] = intent
-            yield _sse({"type": "intent", "intent": intent})
-            yield _sse({"type": "stage", "stage": "intent", "msg": f"意图识别为 {intent}",
-                        "intent": intent, "ms": intent_ms, "ok": True})
+        async for event in chat_stream_events(req.message, req.session_id, user_id=user_id):
+            yield _sse(event)
 
-            if intent == "order":
-                t_tool = time.perf_counter()
-                reply = query_order(req.message)
-                tool_ms = round((time.perf_counter() - t_tool) * 1000, 1)
-                yield _sse({"type": "stage", "stage": "tool", "tool": "query_order",
-                            "msg": "调用订单查询工具 query_order", "ms": tool_ms, "ok": True})
-                yield _sse({"type": "token", "content": reply})
-                yield _sse({"type": "done", "intent": intent,
-                            "total_ms": round((time.perf_counter() - t_start) * 1000, 1)})
-                memory.add(req.session_id, req.message, reply)
-                entry.update(tokens=1, llm_ms=tool_ms,
-                             total_ms=round((time.perf_counter() - t_start) * 1000, 1))
-                traces.record(entry)
-                return
-
-            if intent == "knowledge" and get_active_kb().chunk_count > 0:
-                t_retr = time.perf_counter()
-                docs, detail = await asyncio.to_thread(get_active_kb().search_detailed, req.message)
-                retr_ms = round((time.perf_counter() - t_retr) * 1000, 1)
-                entry["retrieval_ms"] = retr_ms
-                entry["retrieval_detail"] = detail
-                sources = [f"{d.metadata.get('title', '')}#{d.metadata.get('chunk', 0)}" for d in docs]
-                yield _sse({"type": "stage", "stage": "retrieval", "msg": "混合检索完成",
-                            "ms": retr_ms, "detail": detail, "sources": sources, "ok": True})
-                context = "\n\n".join(d.page_content for d in docs)
-                chain = RAG_PROMPT | build_llm() | StrOutputParser()
-                parts: list[str] = []
-                t_gen = time.perf_counter()
-                async for chunk in chain.astream({"context": context, "question": req.message, "history": history}):
-                    if chunk:
-                        if not parts:
-                            entry["first_token_ms"] = round(
-                                (time.perf_counter() - t_start) * 1000, 1)
-                        parts.append(chunk)
-                        yield _sse({"type": "token", "content": chunk})
-                llm_ms = round((time.perf_counter() - t_gen) * 1000, 1)
-                entry["llm_ms"] = llm_ms
-                entry["tokens"] = len(parts)
-                yield _sse({"type": "stage", "stage": "generate",
-                            "msg": f"RAG 生成完成（{len(parts)} tokens）", "ms": llm_ms,
-                            "tokens": len(parts), "ok": True})
-                yield _sse({"type": "stage", "stage": "write",
-                            "msg": "写入会话记忆与语义缓存", "ms": 0.0, "ok": True})
-                yield _sse({"type": "done", "intent": intent, "sources": sources,
-                            "total_ms": round((time.perf_counter() - t_start) * 1000, 1)})
-                memory.add(req.session_id, req.message, "".join(parts))
-                if query_vec is not None:
-                    semantic_cache.put(query_vec, {
-                        "reply": "".join(parts), "intent": "knowledge",
-                        "sources": sources, "engine": "langchain"}, req.message)
-                entry.update(sources=len(sources),
-                             total_ms=round((time.perf_counter() - t_start) * 1000, 1))
-                traces.record(entry)
-                return
-
-            chain = CHAT_PROMPT | build_llm() | StrOutputParser()
-            parts = []
-            t_gen = time.perf_counter()
-            async for chunk in chain.astream({"message": req.message, "history": history}):
-                if chunk:
-                    if not parts:
-                        entry["first_token_ms"] = round(
-                            (time.perf_counter() - t_start) * 1000, 1)
-                    parts.append(chunk)
-                    yield _sse({"type": "token", "content": chunk})
-            llm_ms = round((time.perf_counter() - t_gen) * 1000, 1)
-            entry["llm_ms"] = llm_ms
-            entry["tokens"] = len(parts)
-            yield _sse({"type": "stage", "stage": "generate",
-                        "msg": f"闲聊生成完成（{len(parts)} tokens）", "ms": llm_ms,
-                        "tokens": len(parts), "ok": True})
-            yield _sse({"type": "stage", "stage": "write",
-                        "msg": "写入会话记忆与语义缓存", "ms": 0.0, "ok": True})
-            yield _sse({"type": "done", "intent": intent,
-                        "total_ms": round((time.perf_counter() - t_start) * 1000, 1)})
-            memory.add(req.session_id, req.message, "".join(parts))
-            if query_vec is not None:
-                semantic_cache.put(query_vec, {
-                    "reply": "".join(parts), "intent": "chat",
-                    "sources": [], "engine": "langchain"}, req.message)
-            entry.update(total_ms=round((time.perf_counter() - t_start) * 1000, 1))
-            traces.record(entry)
-        except Exception as exc:
-            logger.exception("流式对话异常: %s", exc)
-            entry.update(status=500,
-                         total_ms=round((time.perf_counter() - t_start) * 1000, 1))
-            traces.record(entry)
-            yield _sse({"type": "stage", "stage": "error", "msg": f"处理失败：{exc}", "ok": False})
-            yield _sse({"type": "token", "content": f"服务开小差了：{exc}"})
-            yield _sse({"type": "done"})
     return StreamingResponse(gen(), media_type="text/event-stream")

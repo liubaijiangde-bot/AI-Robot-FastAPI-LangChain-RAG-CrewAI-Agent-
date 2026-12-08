@@ -71,6 +71,27 @@ retrieval_histogram = Histogram(
     buckets=[0.01, 0.05, 0.1, 0.5, 1.0, 2.0]
 )
 
+# 流式首字延迟（TTFT）
+ttft_histogram = Histogram(
+    'airobot_first_token_duration_seconds',
+    'Time to first token in seconds',
+    ['intent'],
+    buckets=[0.1, 0.3, 0.5, 1.0, 2.0, 5.0, 10.0]
+)
+
+# 安全护栏拦截计数
+guardrail_blocked_counter = Counter(
+    'airobot_guardrail_blocked_total',
+    'Total number of requests blocked by input guardrails'
+)
+
+# 输出 Token 估算计数
+output_tokens_counter = Counter(
+    'airobot_output_tokens_total',
+    'Total number of generated output tokens/chunks',
+    ['model']
+)
+
 
 def metrics_endpoint():
     """Prometheus 指标端点。"""

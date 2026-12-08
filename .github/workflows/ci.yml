@@ -31,9 +31,9 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: 安装核心依赖
-        run: pip install -r requirements.txt
-      - name: 稳定性工程离线单测
-        run: python tests/test_stability.py
+        run: pip install -r requirements.txt pytest
+      - name: 单元测试与集成测试
+        run: pytest tests/test_stability.py tests/test_tracing.py tests/test_p0_p1_improvements.py tests/test_p2_improvements.py -q
       - name: 服务可导入冒烟
         run: python -c "from app.main import app; print('import OK, routes:', len(app.routes))"
 

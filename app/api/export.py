@@ -1,7 +1,7 @@
 """数据导出相关 API 端点"""
-from fastapi import APIRouter, HTTPException, Response, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Response, Query
 
+from app.services.auth import require_role
 from app.services.export import export_service
 from app.services.session_store import session_store
 
@@ -10,8 +10,9 @@ router = APIRouter(prefix="/api/v1/export", tags=["数据导出"])
 
 @router.get("/sessions")
 def export_sessions(
-    format: str = Query("csv", regex="^(csv|json)$"),
-    user_id: str = Query(None)
+    format: str = Query("csv", pattern="^(csv|json)$"),
+    user_id: str = Query(None),
+    _auth=Depends(require_role),
 ):
     """导出会话列表"""
     sessions = session_store.list_sessions(user_id)
@@ -37,7 +38,8 @@ def export_sessions(
 @router.get("/sessions/{session_id}/messages")
 def export_messages(
     session_id: str,
-    format: str = Query("csv", regex="^(csv|json)$")
+    format: str = Query("csv", pattern="^(csv|json)$"),
+    _auth=Depends(require_role),
 ):
     """导出会话消息"""
     messages = session_store.get_messages(session_id)
@@ -66,7 +68,8 @@ def export_messages(
 @router.get("/sessions/{session_id}/history")
 def export_conversation(
     session_id: str,
-    format: str = Query("json", regex="^(json|txt)$")
+    format: str = Query("json", pattern="^(json|txt)$"),
+    _auth=Depends(require_role),
 ):
     """导出完整对话历史"""
     messages = session_store.get_messages(session_id)

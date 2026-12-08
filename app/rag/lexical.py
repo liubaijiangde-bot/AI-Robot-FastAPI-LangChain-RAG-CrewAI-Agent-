@@ -29,8 +29,19 @@ class BM25Index:
         return self._bm25 is not None
 
     def add_documents(self, texts: List[str]) -> None:
-        self._corpus = texts
-        self._bm25 = BM25Okapi([tokenize(t) for t in texts])
+        """追加文档并重建 BM25，保证索引下标与 KnowledgeBase._documents 严格对齐。"""
+        if not texts:
+            return
+        self._corpus.extend(texts)
+        self._bm25 = BM25Okapi([tokenize(t) for t in self._corpus])
+
+    def rebuild(self, texts: List[str]) -> None:
+        """全量重建 BM25（用于删除文档后同步索引）。"""
+        self._corpus = list(texts)
+        if not self._corpus:
+            self._bm25 = None
+        else:
+            self._bm25 = BM25Okapi([tokenize(t) for t in self._corpus])
 
     def search(self, query: str, top_k: int) -> List[int]:
         """返回按 BM25 得分排序的文档索引列表（仅保留得分>0 的命中）。"""

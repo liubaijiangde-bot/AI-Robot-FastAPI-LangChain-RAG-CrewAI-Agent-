@@ -57,7 +57,15 @@ def build_markdown_splitter() -> MarkdownHeaderTextSplitter:
     )
 
 
-def build_vector_store():
+def _milvus_collection_name(kb_id: str | None = None) -> str:
+    base = settings.milvus_collection
+    if not kb_id or kb_id == "default":
+        return base
+    safe = "".join(c if (c.isalnum() or c == "_") else "_" for c in kb_id)
+    return f"{base}_{safe}"
+
+
+def build_vector_store(kb_id: str = "default"):
     """按配置构建向量库后端：inmemory（默认）| milvus（需 pip install langchain-milvus）。"""
     if settings.vector_store == "milvus":
         try:
@@ -72,7 +80,7 @@ def build_vector_store():
             connection_args["token"] = settings.milvus_token
         return Milvus(
             embedding_function=build_embeddings(),
-            collection_name=settings.milvus_collection,
+            collection_name=_milvus_collection_name(kb_id),
             connection_args=connection_args,
             auto_id=True,
         )
@@ -82,8 +90,9 @@ def build_vector_store():
 class KnowledgeBase:
     """进程内知识库：向量 + BM25 双路索引，RRF 融合，可选 bge-reranker 重排。"""
 
-    def __init__(self) -> None:
-        self._store = build_vector_store()
+    def __init__(self, kb_id: str = "default") -> None:
+        self.kb_id = kb_id
+        self._store = build_vector_store(kb_id)
         if settings.vector_store == "milvus" and settings.milvus_reset_on_start:
             # 与内存库"重启即初始"语义一致：先清空集合，启动导入 data/ 时不会重复入库
             try:
@@ -103,7 +112,7 @@ class KnowledgeBase:
 
     def clear(self) -> None:
         """清空当前进程索引，供切换/删除知识库时使用。"""
-        self._store = build_vector_store()
+        self._store = build_vector_store(self.kb_id)
         self._bm25 = BM25Index()
         self._documents = []
         self.chunk_count = 0
@@ -148,22 +157,60 @@ class KnowledgeBase:
 
     def ingest_text_with_strategy(self, title: str, text: str, strategy: str = "auto",
                                   chunk_size: int | None = None,
-                                  chunk_overlap: int | None = None) -> int:
+                                  chunk_overlap: int | None = None,
+                                  document_id: str | None = None) -> int:
         chunks = self.split_text(title, text, strategy, chunk_size, chunk_overlap)
+        doc_key = document_id or title
         docs = [
             Document(
                 page_content=c.page_content,
                 metadata={**c.metadata, "title": title, "chunk": i,
-                          "doc_id": f"{title}#{i}"},
+                          "document_id": document_id or "",
+                          "doc_id": f"{doc_key}#{i}"},
             )
             for i, c in enumerate(chunks)
         ]
         if docs:
             self._documents.extend(docs)
-            invoke_with_retry(self._store.add_documents, docs)
+            ids = [d.metadata["doc_id"] for d in docs]
+            if isinstance(self._store, InMemoryVectorStore):
+                invoke_with_retry(self._store.add_documents, docs, ids=ids)
+            else:
+                invoke_with_retry(self._store.add_documents, docs)
             self._bm25.add_documents([d.page_content for d in docs])
-            self.chunk_count += len(docs)
+            self.chunk_count = len(self._documents)
         return len(docs)
+
+    def delete_document(self, document_id: str | None = None, title: str | None = None) -> int:
+        """从向量索引和 BM25 索引中同步移除指定文档的所有分块，返回移除分块数。"""
+        if not document_id and not title:
+            return 0
+        removed_ids: list[str] = []
+        kept_docs: List[Document] = []
+        for doc in self._documents:
+            match_id = bool(document_id and doc.metadata.get("document_id") == document_id)
+            match_title = bool(title and doc.metadata.get("title") == title)
+            if match_id or (not document_id and match_title):
+                removed_ids.append(doc.metadata.get("doc_id", ""))
+            else:
+                kept_docs.append(doc)
+        if not removed_ids:
+            return 0
+        self._documents = kept_docs
+        self.chunk_count = len(self._documents)
+        self._bm25.rebuild([d.page_content for d in self._documents])
+        if isinstance(self._store, InMemoryVectorStore):
+            self._store.delete(ids=[rid for rid in removed_ids if rid])
+        else:
+            # Milvus 按表达式删除或兜底忽略
+            try:
+                if document_id:
+                    self._store.delete(expr=f'document_id == "{document_id}"')
+                elif title:
+                    self._store.delete(expr=f'title == "{title}"')
+            except Exception:
+                pass
+        return len(removed_ids)
 
     def embed_query(self, query: str) -> list[float]:
         """查询向量化（语义缓存用），带重试。"""
@@ -289,7 +336,7 @@ def get_kb(kb_id: str | None = None) -> KnowledgeBase:
     global _active_kb_id
     key = kb_id or _active_kb_id
     if key not in _kb_instances:
-        _kb_instances[key] = KnowledgeBase()
+        _kb_instances[key] = KnowledgeBase(kb_id=key)
     return _kb_instances[key]
 
 

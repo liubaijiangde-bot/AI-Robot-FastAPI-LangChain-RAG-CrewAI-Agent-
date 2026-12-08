@@ -46,6 +46,14 @@ class MetadataStore:
         with self._connect() as db:
             return [dict(x) for x in db.execute("SELECT * FROM documents WHERE knowledge_base_id=? ORDER BY created_at DESC", (kb_id,))]
 
+    def find_document_by_sha256(self, kb_id: str, sha256: str):
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT * FROM documents WHERE knowledge_base_id=? AND sha256=? AND status!='deleted' ORDER BY created_at DESC LIMIT 1",
+                (kb_id, sha256),
+            ).fetchone()
+            return dict(row) if row else None
+
     def update_document(self, doc_id, **fields):
         fields["updated_at"] = time.time()
         with self._lock, self._connect() as db:

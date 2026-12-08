@@ -14,7 +14,7 @@ Spring Cloud / Node.js 后端）通过 HTTP/SSE 集成调用。
 
 ## 目录
 
-- [项目现状（2026-11-30）](#项目现状2026-11-30)
+- [项目现状（2026-12-08）](#项目现状2026-12-08)
 - [项目定位](#项目定位)
 - [核心能力总览](#核心能力总览)
 - [功能详解](#功能详解)
@@ -33,44 +33,37 @@ Spring Cloud / Node.js 后端）通过 HTTP/SSE 集成调用。
 - [常见问题](#常见问题)
 - [License](#license)
 
-## 项目现状（2026-11-30）
+## 项目现状（2026-12-08）
 
-当前版本 **v2.0.0**。在 v1 的 RAG + 多 Agent + 稳定性工程基础上，新增了一批平台化模块。
-它们的完成度不一，按实际接入情况分三类：
+当前版本 **v2.1.0**。已完成 P0（安全与正确性修复）、P1（持久化与主链路收口）、P2（文档解析升级 / 原生 Tool-Calling Agent / 安全护栏 / Redis 分布式状态 / Prometheus 全链路埋点）全部核心改造：
 
 **已接入并可用**
 
 | 模块 | 位置 | 说明 |
 |---|---|---|
-| 多知识库管理 | `app/services/knowledge_bases.py` | 知识库增删改查与切换，目录存于 `data/knowledge_bases.json` |
-| 文档生命周期 | `app/services/persistence.py` | 上传 → 分块预览 → 入库 → 任务查询，元数据存于 `data/airobot.sqlite3` |
-| API Key 角色鉴权 | `app/services/auth.py` | `X-API-Key` 区分 admin / editor / viewer；三个 Key 都未配置时不校验 |
-| JWT 认证 | `app/api/auth.py`、`app/services/auth_jwt.py` | 注册 / 登录 / 刷新 / 当前用户；用户存在内存中，内置演示账号 |
-| 批量导入 | `app/api/batch.py`、`app/services/batch_import.py` | 按目录批量导入，异步任务可查询、可取消 |
-| 数据导出 | `app/api/export.py` | 会话与消息导出为 CSV / JSON / TXT |
-| 插件系统 | `app/api/plugins.py`、`app/plugins/` | 插件列表 / 执行 / 热重载，附示例 `weather_plugin` |
-| Prometheus 指标 | `GET /metrics` | `prometheus-client` 暴露请求与业务指标 |
-| 结构化日志 | `app/services/logging_config.py` | 统一日志格式 |
-| 前端页面 | `/chat.html`、`/admin.html`、`/dashboard` | 用户对话页、管理后台、监控控制台 |
+| 多知识库管理 | `app/services/knowledge_bases.py` | 知识库增删改查与切换，Milvus 集合与语义缓存均按 `kb_id` 隔离 |
+| 文档生命周期与去重 | `app/services/persistence.py`、`app/rag/loader.py` | 支持 PDF(含表格)/DOCX(含表格)/MD/TXT/CSV/JSON/HTML 解析、SHA-256 上传去重、删除同步清理向量库与 BM25 索引 |
+| 统一对话与多轮改写 | `app/services/chat.py` | 同步与 SSE 流式复用同一编排主链路，支持多轮 Query 改写（指代消解）与 `model_manager` 健康模型选择 |
+| 原生多步 Agent & 插件 | `app/agents/native_agent.py`、`app/plugins/` | `AIROBOT_AGENT_MODE=native` 启用原生 Tool-Calling 多步循环，支持复合意图并自动挂载已注册插件 |
+| 安全护栏与 PII 脱敏 | `app/services/guardrails.py` | 拦截 Prompt Injection，并在 Trace 中自动脱敏手机号/身份证/银行卡 |
+| 会话持久化与导出 | `app/services/memory.py`、`app/services/session_store.py` | `MemoryStore` 带 LRU/TTL 防泄漏并双写至 SQLite / Redis，`sessions` 与 `export` 接口返回真实对话数据 |
+| 认证鉴权与租户中间件 | `app/services/auth_jwt.py`、`app/middleware/tenant.py` | JWT 用户与刷新令牌已持久化至 SQLite；`AIROBOT_DEV_MODE=false` 时强制校验 Bearer 令牌；管理/批量/插件/导出接口均接入 `X-API-Key` 角色鉴权，批量导入限制白名单目录 |
+| 分布式状态与限流 | `app/services/ratelimit.py`、`app/services/session_store.py` | 配置 `AIROBOT_REDIS_URL` 后自动启用 Redis ZSET 分布式滑动窗口限流与 Redis 会话存储，不可用时无缝降级本地模式 |
+| Prometheus & 可观测性 | `app/services/metrics.py`、`GET /metrics` | 挂载 HTTP 中间件与全链路埋点（请求/意图/缓存/限流/护栏/检索/LLM/TTFT/Token/知识库分块），可选对接 Langfuse |
+| 前端页面 | `/chat.html`、`/admin.html`、`/dashboard` | 用户对话页、管理后台（已对齐后端文档/知识库接口）、实时监控控制台 |
 
-**有代码但未接入主链路**
+**尚未接入主链路的可选模块**
 
-- 会话持久化（`app/services/session_store.py`）：会话 API 已开放，但对话流程没有写入 SQLite，`/api/v1/sessions` 目前返回空。对话记忆仍走进程内存。
-- 多模型管理（`app/services/model_manager.py`）：启动时初始化，对话链路尚未通过它选择模型。
-- 多租户（`app/middleware/tenant.py`）：中间件会从请求中解析租户与用户，但检索和会话数据没有按租户隔离。
-- Webhook（`app/services/webhooks.py`）：事件触发函数已定义，业务代码中没有调用。
-- 国际化（`app/services/i18n.py`）：加载逻辑已就绪，`locales/` 目录下还没有翻译文件。
-- 数据库脚本（`database/init_sqlite.sql`、`init_postgresql.sql`）：建表脚本已提供，应用当前不使用它们，SQLite 表由代码在首次启动时自动创建。
+- Webhook（`app/services/webhooks.py`）：事件触发函数已定义，可按需接入业务回调。
+- 国际化（`app/services/i18n.py`）：加载逻辑已就绪，`locales/` 目录下可按需补充翻译文件。
 
-**生产使用前必须处理**
+**生产使用前必须配置**
 
-- 配置 `AIROBOT_JWT_SECRET_KEY`，否则每次重启都会随机生成密钥，已签发的令牌全部失效。
-- JWT 用户保存在内存中，并内置演示账号 `admin / admin123`，上线前需要接入数据库并移除演示账号。
-- 配置 `AIROBOT_*_API_KEY`，否则知识库与文档管理接口不做鉴权。
+- 设置 `AIROBOT_DEV_MODE=false`（禁用无令牌放行与演示账号自动写入）。
+- 配置强随机 `AIROBOT_JWT_SECRET_KEY`，否则重启后已签发令牌全部失效。
+- 配置 `AIROBOT_*_API_KEY` 与具体的 `AIROBOT_CORS_ORIGINS`，并在多 Worker 部署时配置 `AIROBOT_REDIS_URL`。
 
-**验证情况**：在本地 Python 3.11 环境安装 `requirements.txt` 后，`pytest tests` 9 项全部通过；
-服务启动后 `/health`、`/api/v1/stats`、`/api/v1/knowledge-bases`、`/metrics`、`/chat.html`、
-`/admin.html`、`/docs` 均返回 200。未在本次验证中调用真实大模型。
+**验证情况**：本地 Python 3.11 环境下，`compileall` 零语法错误，`pytest` 全部 **25 项** 单元与集成测试（稳定性、链路追踪、P0/P1/P2 回归与契约测试）均通过，并已接入 GitHub Actions CI 门禁。
 
 更多专题文档：[QUICKSTART.md](QUICKSTART.md)（快速上手）、[ENV_CONFIG_GUIDE.md](ENV_CONFIG_GUIDE.md)（环境变量）、
 [INTEGRATION_GUIDE.md](INTEGRATION_GUIDE.md)（集成说明）、[README_FEATURES.md](README_FEATURES.md)（新功能说明）、
@@ -574,9 +567,15 @@ airobot/
 | AIROBOT_RETRY_ATTEMPTS / RETRY_MAX_WAIT | 重试次数与最大退避秒数 |
 | AIROBOT_RATELIMIT_ENABLED / RATELIMIT_PER_MINUTE | 限流开关与每分钟上限（按 IP，60 秒窗口） |
 | AIROBOT_CACHE_ENABLED / CACHE_THRESHOLD / CACHE_LEXICAL_THRESHOLD / CACHE_MAX_ENTRIES | 语义缓存开关与双门限参数 |
-| AIROBOT_MEMORY_MAX_TURNS / AIROBOT_MEMORY_RETRIEVE_TURNS | 会话记忆保留轮次 / 带入上下文的轮次 |
+| AIROBOT_MEMORY_MAX_TURNS / AIROBOT_MEMORY_RETRIEVE_TURNS / MEMORY_TTL_SECONDS / MEMORY_MAX_SESSIONS | 会话记忆保留轮次、上下文轮次及内存 LRU/TTL 上限 |
+| AIROBOT_QUERY_REWRITE_ENABLED | 多轮追问指代消解开关（默认 `true`） |
+| AIROBOT_AGENT_MODE | 编排模式：`router`（默认）/ `native`（原生 Tool-Calling 多步 Agent）/ `crew` |
+| AIROBOT_GUARDRAILS_ENABLED | 输入 Prompt Injection 检测与日志 PII 脱敏开关（默认 `true`） |
+| AIROBOT_DEV_MODE / CORS_ORIGINS / BATCH_IMPORT_ROOT | 开发模式开关（生产置 `false`）、CORS 白名单、批量导入允许根目录 |
 | AIROBOT_ADMIN_API_KEY / EDITOR_API_KEY / VIEWER_API_KEY | `X-API-Key` 角色鉴权，三个都为空时不校验 |
 | AIROBOT_JWT_SECRET_KEY / JWT_ACCESS_TOKEN_EXPIRE_MINUTES / JWT_REFRESH_TOKEN_EXPIRE_DAYS | JWT 签名密钥与令牌有效期（密钥为空时每次启动随机生成） |
+| AIROBOT_REDIS_URL / SESSION_BACKEND | Redis 连接串（启用分布式限流）与会话后端（`sqlite` / `redis`） |
+| AIROBOT_LANGFUSE_PUBLIC_KEY / SECRET_KEY / HOST | 可选 Langfuse 链路追踪配置 |
 | AIROBOT_VECTOR_STORE / MILVUS_URI / MILVUS_TOKEN / MILVUS_COLLECTION / MILVUS_RESET_ON_START | 向量库后端（inmemory/milvus）与 Milvus 连接、集合、启动重置开关 |
 
 ## 常见问题
